@@ -3,6 +3,7 @@
   "version": "1.18.0-beta2",
   "description": "Manage the brightness of monitors from your system tray",
   "main": "src/electron.js",
+  "disableUpdates": true,
   "scripts": {
     "start": "electron . --dev",
     "parcel": "node src/parcel.js --mode dev",
@@ -78,6 +79,8 @@
       "src/vcp-codes.js",
       "src/volume-utils.js",
       "src/feature-utils.js",
+      "src/display-layout.js",
+      "src/display-control.js",
       "src/assets/tray-icons/dark/*.ico",
       "src/assets/tray-icons/light/*.ico",
       "src/light-sensor/*",

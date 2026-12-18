@@ -18,7 +18,8 @@ enum DISPLAYCONFIG_DEVICE_INFO_TYPE_INTERNAL {
 // this builds with older SDKs; on older Windows the call simply fails and
 // the legacy path is used.
 enum {
-    TT_DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15
+    TT_DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 = 15,
+    TT_DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE = 16
 };
 
 typedef enum _TT_DISPLAYCONFIG_ADVANCED_COLOR_MODE {
@@ -47,6 +48,19 @@ typedef struct _TT_DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 {
     UINT32 bitsPerColorChannel;
     TT_DISPLAYCONFIG_ADVANCED_COLOR_MODE activeColorMode;
 } TT_DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2;
+
+// Also Windows 11 24H2+. Unlike the legacy advanced color state, this leaves
+// Auto Color Management alone.
+typedef struct _TT_DISPLAYCONFIG_SET_HDR_STATE {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    union {
+        struct {
+            UINT32 enableHdr : 1;
+            UINT32 reserved : 31;
+        };
+        UINT32 value;
+    };
+} TT_DISPLAYCONFIG_SET_HDR_STATE;
 
 typedef struct _DISPLAYCONFIG_SET_SDR_WHITE_LEVEL {
     DISPLAYCONFIG_DEVICE_INFO_HEADER header;
@@ -300,9 +314,75 @@ Napi::Boolean nodeSetSDRBrightness(const Napi::CallbackInfo& info) {
     return Napi::Boolean::New(info.Env(), result);
 }
 
+LONG pathSetHDR(const DISPLAYCONFIG_PATH_INFO &path, bool enabled) {
+    TT_DISPLAYCONFIG_SET_HDR_STATE state = {};
+    state.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE) TT_DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE;
+    state.header.size = sizeof(state);
+    state.header.adapterId = path.targetInfo.adapterId;
+    state.header.id = path.targetInfo.id;
+    state.enableHdr = enabled;
+
+    LONG result = DisplayConfigSetDeviceInfo(&state.header);
+    if (result == ERROR_SUCCESS) {
+        return result;
+    }
+
+    // Older Windows
+    DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE legacy = {};
+    legacy.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+    legacy.header.size = sizeof(legacy);
+    legacy.header.adapterId = path.targetInfo.adapterId;
+    legacy.header.id = path.targetInfo.id;
+    legacy.enableAdvancedColor = enabled;
+    return DisplayConfigSetDeviceInfo(&legacy.header);
+}
+
+// Switching HDR can take a second or more, so it doesn't block JavaScript
+class SetHDRWorker : public Napi::AsyncWorker {
+   public:
+    SetHDRWorker(Napi::Env env, std::string path, bool enabled)
+        : Napi::AsyncWorker(env), deferred(Napi::Promise::Deferred::New(env)), path(path), enabled(enabled), success(false) {}
+
+    void Execute() override {
+        std::map<std::string, Display> displays = getDisplays();
+        auto display = displays.find(this->path);
+        if (display != displays.end() && display->second.hdrSupported) {
+            this->success = (pathSetHDR(display->second.target, this->enabled) == ERROR_SUCCESS);
+        }
+    }
+
+    void OnOK() override {
+        this->deferred.Resolve(Napi::Boolean::New(Env(), this->success));
+    }
+
+    void OnError(const Napi::Error &error) override {
+        this->deferred.Reject(error.Value());
+    }
+
+    Napi::Promise::Deferred deferred;
+
+   private:
+    std::string path;
+    bool enabled;
+    bool success;
+};
+
+// Resolves false if the display isn't there, doesn't support HDR or if Windows refused
+Napi::Value nodeSetHDREnabled(const Napi::CallbackInfo& info) {
+    if(info.Length() != 2 || !info[0].IsString() || !info[1].IsBoolean()) {
+        Napi::TypeError::New(info.Env(), "Expected a display path and a boolean").ThrowAsJavaScriptException();
+        return info.Env().Undefined();
+    }
+    auto worker = new SetHDRWorker(info.Env(), info[0].As<Napi::String>(), info[1].As<Napi::Boolean>());
+    auto promise = worker->deferred.Promise();
+    worker->Queue();
+    return promise;
+}
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set(Napi::String::New(env, "getDisplays"), Napi::Function::New(env, nodeGetDisplays));
     exports.Set(Napi::String::New(env, "setSDRBrightness"), Napi::Function::New(env, nodeSetSDRBrightness));
+    exports.Set(Napi::String::New(env, "setHDREnabled"), Napi::Function::New(env, nodeSetHDREnabled));
     return exports;
 }
 

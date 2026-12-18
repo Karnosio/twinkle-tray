@@ -563,6 +563,105 @@ module.exports.restoreDisplayConfig = async (args) => {
   }
 };
 
+/**
+ * @typedef DisplayLayoutEntry
+ * @type {object}
+ * @property {Buffer} pathBuffer A DISPLAYCONFIG_PATH_INFO from {@link queryDisplayConfig}, naming
+ *   the source and target to use
+ * @property {Buffer | undefined} savedPathBuffer The DISPLAYCONFIG_PATH_INFO this display had when it
+ *   was last active. Its rotation, scaling and refresh rate are used.
+ * @property {Buffer | undefined} sourceModeBuffer A DISPLAYCONFIG_MODE_INFO source struct
+ * @property {Buffer | undefined} targetModeBuffer A DISPLAYCONFIG_MODE_INFO target struct
+ * @property {number | undefined} x Desktop position, required with modes
+ * @property {number | undefined} y Desktop position, required with modes
+ */
+
+/**
+ * @typedef ApplyDisplayLayoutArgs
+ * @type {object}
+ * @property {DisplayLayoutEntry[]} entries The displays to keep on. All others are turned off.
+ * @property {boolean} extend Ignore entries and use the last extended layout Windows remembers
+ * @property {boolean} validateOnly Only test the layout, without changing any display
+ * @property {boolean} persistent Whether to save this configuration as the default configuration
+ */
+
+/**
+ * Makes exactly the given displays active.
+ *
+ * Each entry names its own source, so unlike {@link toggleEnabledDisplays} a
+ * display that is turned back on extends the desktop instead of duplicating
+ * another display. Windows picks the modes of entries that don't have any.
+ *
+ * @param {ApplyDisplayLayoutArgs} args
+ */
+module.exports.applyDisplayLayout = (args) => {
+  return new Promise((resolve, reject) => {
+    const ran = addon.win32_applyDisplayLayout(args, (_, errorCode) => {
+      if (errorCode === 0) {
+        resolve();
+      } else {
+        reject(new Win32Error(errorCode));
+      }
+    });
+    if (!ran) {
+      reject(new Win32Error(87));
+    }
+  });
+};
+
+/**
+ * @typedef SourceRefreshRates
+ * @type {object}
+ * @property {number} current The refresh rate in use, in whole Hz
+ * @property {number[]} rates The refresh rates available at the current resolution, lowest first
+ */
+
+/**
+ * Lists the refresh rates each source can use without changing its resolution.
+ *
+ * @param {ConfigId[]} sources
+ * @returns {Promise<(SourceRefreshRates | null)[]>} In the order of sources, null for a source
+ *   that isn't in use
+ */
+module.exports.listRefreshRates = (sources) => {
+  return new Promise((resolve, reject) => {
+    const ran = addon.win32_listRefreshRates(sources, (_, result) => resolve(result));
+    if (!ran) {
+      reject(new Win32Error(87));
+    }
+  });
+};
+
+/**
+ * @typedef SetRefreshRateArgs
+ * @type {object}
+ * @property {ConfigId} source
+ * @property {number} rate One of the rates from {@link listRefreshRates}
+ * @property {boolean} validateOnly Only test the refresh rate, without using it
+ * @property {boolean} persistent Whether to save the refresh rate. Otherwise it's gone after a restart.
+ */
+
+/**
+ * Changes the refresh rate of a source, keeping its resolution.
+ *
+ * @param {SetRefreshRateArgs} args
+ */
+module.exports.setRefreshRate = (args) => {
+  return new Promise((resolve, reject) => {
+    const ran = addon.win32_setRefreshRate(args, (_, result) => {
+      if (result === 0) {
+        resolve();
+      } else {
+        // Not a Win32 error code, but one of the DISP_CHANGE_* results
+        reject(new Error(`Display change result ${result}`));
+      }
+    });
+    if (!ran) {
+      reject(new Win32Error(87));
+    }
+  });
+};
+
 let currentDisplayConfig;
 const displayChangeCallbacks = new Set();
 

@@ -185,8 +185,17 @@ function dismissUpdate() {
     ipc.send('ignore-update', window.latestVersion.version)
 }
 
+// Which displays Windows is using
+ipc.on('display-states-updated', (event, displayStates) => {
+    window.displayStates = displayStates
+    window.dispatchEvent(new CustomEvent('displayStatesUpdated', {
+        detail: displayStates
+    }))
+})
+
 // Tray icon clicked
 ipc.on('tray-clicked', () => {
+    ipc.send('request-display-states')
     window.document.getElementById("root").dataset["sleep"] = false
     setPanelVisibility(true)
 })
@@ -442,6 +451,7 @@ window.panelAnimationDone = panelAnimationDone
 window.setPanelVisibility = setPanelVisibility
 window.turnOffDisplays = turnOffDisplays
 window.allMonitors = []
+window.displayStates = { displays: [], duplicated: false, busy: false, error: false, pendingRate: false }
 window.lastUpdate = Date.now()
 window.showPanel = false
 window.isAcrylic = false

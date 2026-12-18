@@ -17,6 +17,9 @@ const appBuildShort = (appBuild && appBuild.length > 7 ? appBuild.slice(0, 7) : 
 const isAppX = (app.name == "twinkle-tray-appx" ? true : false)
 const isPortable = (app.name == "twinkle-tray-portable" ? true : false)
 
+// Official releases would replace a build that has its own changes
+const updatesDisabled = (package?.disableUpdates === true)
+
 const Utils = require("./Utils")
 const { scaleVolume } = require("./volume-utils")
 const { scaleFeature } = require("./feature-utils")
@@ -79,7 +82,9 @@ const monitorRules = require('./monitor-rules.json')
 const knownDDCBrightnessVCPs = monitorRules?.ddcBrightnessCodes
 
 const { fork, exec } = require('child_process');
-const { VerticalRefreshRateContext, addDisplayChangeListener } = require("win32-displayconfig");
+const w32disp = require("win32-displayconfig");
+const { VerticalRefreshRateContext, addDisplayChangeListener } = w32disp;
+const DisplayControl = require("./display-control")
 const refreshCtx = new VerticalRefreshRateContext();
 
 const {WindowUtils, BrightnessKeys, MediaStatus, PowerEvents, AppStartup, DisplayBrightness} = require("tt-windows-utils")
@@ -1885,7 +1890,7 @@ async function doHotkey(hotkey, options = {}) {
       try {
 
         // Read current brightness first if that hasn't happened recently
-        if (action.type !== "refresh" && lastRefreshMonitors < Date.now() - 10000) {
+        if (action.type !== "refresh" && action.type !== "extend" && lastRefreshMonitors < Date.now() - 10000) {
           await refreshKnownBrightness()
         }
 
@@ -1895,6 +1900,9 @@ async function doHotkey(hotkey, options = {}) {
         } else if (action.type === "refresh") {
           showOverlay = false
           await refreshMonitors(true, true)
+        } else if (action.type === "extend") {
+          showOverlay = false
+          await changeDisplays(() => displayControl.extend())
         } else if (action.type === "set" || action.type === "offset" || action.type === "cycle") {
 
           // Build list of all applicable monitors
@@ -3772,6 +3780,57 @@ function readInstanceName(insName) {
 
 //
 //
+//    Turning displays on and off in Windows
+//
+//
+
+const displayLayoutPath = path.join(configFilesDir, `\\display-layout${(isDev ? "-dev" : "")}.json`)
+const displayControl = new DisplayControl({
+  api: w32disp,
+  hdr: require("windows-hdr"),
+  store: {
+    read: () => (fs.existsSync(displayLayoutPath) ? JSON.parse(fs.readFileSync(displayLayoutPath)) : {}),
+    write: layout => fs.writeFileSync(displayLayoutPath, JSON.stringify(layout))
+  },
+  onChange: state => {
+    sendToAllWindows('display-states-updated', state)
+    setTrayMenu()
+  }
+})
+
+function startDisplayControl() {
+  // Always on, since this only lists the displays. The settings that turn
+  // these events off are about refreshing brightness.
+  addDisplayChangeListener(() => displayControl.refresh())
+  screen.addListener("display-added", () => displayControl.refresh())
+  screen.addListener("display-removed", () => displayControl.refresh())
+  displayControl.refresh()
+}
+
+// Windows moves focus and windows around while displays change. Don't let that
+// close the flyout, and put it back on the (new) primary display afterwards.
+let displayChangesRunning = 0
+async function changeDisplays(change) {
+  displayChangesRunning++
+  try {
+    await change()
+    // Electron learns about the new displays shortly after
+    await Utils.wait(500)
+  } finally {
+    displayChangesRunning--
+  }
+  if (displayChangesRunning || !mainWindow || panelState !== "visible" || !panelSize.visible) return
+  repositionPanel()
+  mainWindow.focus()
+  setTimeout(() => {
+    // Without focus there's no blur event, so it would never close
+    if (mainWindow && panelSize.visible && !displayChangesRunning && !mainWindow.isFocused()) closePanelOnBlur()
+  }, 250)
+}
+
+
+//
+//
 //    IPC Events
 //
 //
@@ -3881,6 +3940,24 @@ ipcMain.on('apply-last-known-monitors', () => { setKnownBrightness() })
 
 ipcMain.on('sleep-displays', () => sleepDisplays(settings.sleepAction, 1000))
 ipcMain.on('sleep-display', (e, hwid) => turnOffDisplayDDC(hwid, true))
+
+ipcMain.on('request-display-states', event => {
+  displayControl.clearError()
+  event.sender.send('display-states-updated', displayControl.getState())
+  displayControl.refresh()
+})
+ipcMain.on('set-display-active', (e, { key, active }) => changeDisplays(() => displayControl.setActive(key, active === true)))
+ipcMain.on('show-only-display', (e, key) => changeDisplays(() => displayControl.showOnly(key)))
+ipcMain.on('extend-displays', () => changeDisplays(() => displayControl.extend()))
+ipcMain.on('set-hdr', (e, { key, enabled }) => changeDisplays(async () => {
+  // HDR decides which brightness controls a display has. Right after the switch
+  // it doesn't answer DDC/CI requests yet, and would lose its slider.
+  if (await displayControl.setHDR(key, enabled === true)) setTimeout(() => refreshMonitors(true, true), 1500)
+}))
+ipcMain.on('set-refresh-rate', (e, { key, rate }) => changeDisplays(() => displayControl.setRefreshRate(key, rate)))
+ipcMain.on('confirm-refresh-rate', () => displayControl.confirmRefreshRate())
+ipcMain.on('revert-refresh-rate', () => changeDisplays(() => displayControl.revertRefreshRate()))
+
 ipcMain.on('set-volume', (e, values) => {
   if (!Number.isInteger(values.value) || values.value < 0 || values.value > 0xFFFF) return
   setRecentlyInteracted(true)
@@ -4026,13 +4103,8 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
   })
 
   mainWindow.on("blur", () => {
-    // Only run when not in an overlay
-    if (canReposition) {
-      if (!mainWindow.webContents.isDevToolsOpened()) {
-        sendToAllWindows("panelBlur")
-        showPanel(false)
-      }
-    }
+    if (displayChangesRunning) return;
+    closePanelOnBlur()
   })
 
   mainWindow.on('move', (e) => {
@@ -4152,6 +4224,16 @@ function createPanel(toggleOnLoad = false, startLocked = false, showOnLoad = tru
   if(!settings.disablePowerNotifications) PowerEvents.registerPowerSettingNotifications(getMainWindowHandle())
   applyNativeBrightnessKeys()
 
+}
+
+function closePanelOnBlur() {
+  // Only run when not in an overlay
+  if (canReposition) {
+    if (!mainWindow.webContents.isDevToolsOpened()) {
+      sendToAllWindows("panelBlur")
+      showPanel(false)
+    }
+  }
 }
 
 function currentOverlayType() {
@@ -4693,6 +4775,7 @@ app.on("ready", async () => {
   getLocalization()
   showIntro()
   createPanel(false, true)
+  startDisplayControl()
 
   await doWMIBridgeTest()
   // Windows may already say the user is away, so the monitors may be off. The
@@ -4813,6 +4896,8 @@ function setTrayMenu() {
     getDetectIdleMenuItem(),
     getProfilesMenuItem(),
     getPausableSeparatorMenuItem(),
+    // Also the way back if a display was turned off and the flyout can't be seen
+    { label: T.t("GENERIC_EXTEND_DISPLAYS"), type: 'normal', visible: displayControl.displays.length !== 1, click: () => changeDisplays(() => displayControl.extend()) },
     { label: T.t("GENERIC_REFRESH_DISPLAYS"), type: 'normal', click: () => refreshMonitors(true, true) },
     { label: T.t("GENERIC_SETTINGS"), type: 'normal', click: createSettings },
     { type: 'separator' },
@@ -5147,6 +5232,7 @@ function createSettings() {
         settings,
         lastTheme,
         settingsPath,
+        updatesDisabled,
         useNativeMica: isReallyWin11_22H2
       })).toString('base64')]
     }
@@ -5254,6 +5340,7 @@ ipcMain.on("windowClose", e => {
 let latestVersion = false
 let lastCheck = false
 checkForUpdates = async (force = false) => {
+  if (updatesDisabled) return false;
   if (!force) {
     if (!settings.checkForUpdates) return false;
     if (lastCheck && lastCheck == new Date().getDate()) return false;

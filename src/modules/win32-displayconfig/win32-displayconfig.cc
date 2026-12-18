@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <memory>
+#include <set>
 #include <vector>
 
 const int DEVICE_NAME_SIZE = 64;   // 64 comes from DISPLAYCONFIG_TARGET_DEVICE_NAME.monitorFriendlyDeviceName
@@ -62,6 +63,30 @@ struct Win32RestoreDisplayConfigDevice {
     DISPLAYCONFIG_PATH_INFO pathInfo;
     DISPLAYCONFIG_MODE_INFO sourceModeInfo;
     DISPLAYCONFIG_MODE_INFO targetModeInfo;
+};
+
+// One display in a layout for ApplyDisplayLayout.
+struct Win32LayoutEntry {
+    // A path reported by QueryDisplayConfig for the current hardware
+    DISPLAYCONFIG_PATH_INFO path;
+    // The path this display had when it was last active. Only the settings
+    // that describe the picture are read from it, never its IDs.
+    bool hasSavedPath;
+    DISPLAYCONFIG_PATH_INFO savedPath;
+    // Without modes, Windows picks the resolution, refresh rate and position
+    bool hasModes;
+    DISPLAYCONFIG_MODE_INFO sourceMode;
+    DISPLAYCONFIG_MODE_INFO targetMode;
+    POINTL position;
+};
+
+struct Win32LayoutArgs {
+    Win32LayoutArgs() : entries(), extend(false), validateOnly(false), persistent(false) {}
+
+    std::vector<struct Win32LayoutEntry> entries;
+    bool extend;
+    bool validateOnly;
+    bool persistent;
 };
 
 DWORD RunDisplayChangeContextLoop(LPVOID lpParam);
@@ -468,6 +493,162 @@ LONG RestoreDeviceConfig(const std::shared_ptr<std::vector<struct Win32RestoreDi
         rgModeInfo.size(),
         rgModeInfo.data(),
         SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | persistFlag);
+}
+
+// Makes exactly the given displays active, with the given modes and positions.
+//
+// Unlike ToggleEnabled, each entry names its own source, so a display that is
+// turned back on extends the desktop instead of duplicating another display.
+LONG ApplyDisplayLayout(const std::shared_ptr<struct Win32LayoutArgs> args) {
+    const UINT32 action = args->validateOnly ? SDC_VALIDATE : SDC_APPLY;
+
+    if (args->extend) {
+        // The last extended layout Windows remembers, same as Win+P > Extend
+        return SetDisplayConfig(0, NULL, 0, NULL, action | SDC_TOPOLOGY_EXTEND);
+    }
+
+    if (args->entries.empty()) {
+        // This would turn every display off
+        return ERROR_INVALID_PARAMETER;
+    }
+
+    std::vector<DISPLAYCONFIG_PATH_INFO> rgPathInfo;
+    std::vector<DISPLAYCONFIG_MODE_INFO> rgModeInfo;
+
+    for (auto it = args->entries.begin(); it != args->entries.end(); it++) {
+        auto path = it->path;
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        path.sourceInfo.statusFlags = 0;
+        path.targetInfo.statusFlags = 0;
+        path.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+
+        if (it->hasSavedPath) {
+            path.targetInfo.rotation = it->savedPath.targetInfo.rotation;
+            path.targetInfo.scaling = it->savedPath.targetInfo.scaling;
+            path.targetInfo.refreshRate = it->savedPath.targetInfo.refreshRate;
+            path.targetInfo.scanLineOrdering = it->savedPath.targetInfo.scanLineOrdering;
+        }
+
+        if (it->hasModes) {
+            // Displays that duplicate each other share a source, and a source
+            // may only have one entry in the mode array.
+            UINT32 sourceModeIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            for (UINT32 i = 0; i < rgModeInfo.size(); i++) {
+                if (rgModeInfo[i].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE &&
+                    rgModeInfo[i].id == path.sourceInfo.id &&
+                    rgModeInfo[i].adapterId.LowPart == path.sourceInfo.adapterId.LowPart &&
+                    rgModeInfo[i].adapterId.HighPart == path.sourceInfo.adapterId.HighPart) {
+                    sourceModeIdx = i;
+                    break;
+                }
+            }
+
+            if (sourceModeIdx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID) {
+                auto sourceMode = it->sourceMode;
+                sourceMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+                sourceMode.adapterId = path.sourceInfo.adapterId;
+                sourceMode.id = path.sourceInfo.id;
+                sourceMode.sourceMode.position = it->position;
+                sourceModeIdx = (UINT32)rgModeInfo.size();
+                rgModeInfo.push_back(sourceMode);
+            }
+
+            auto targetMode = it->targetMode;
+            targetMode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+            targetMode.adapterId = path.targetInfo.adapterId;
+            targetMode.id = path.targetInfo.id;
+
+            path.sourceInfo.modeInfoIdx = sourceModeIdx;
+            path.targetInfo.modeInfoIdx = (UINT32)rgModeInfo.size();
+            rgModeInfo.push_back(targetMode);
+        }
+
+        rgPathInfo.push_back(path);
+    }
+
+    const UINT32 flags = action | SDC_USE_SUPPLIED_DISPLAY_CONFIG |
+                         ((args->persistent && !args->validateOnly) ? SDC_SAVE_TO_DATABASE : 0);
+
+    // Ask for exactly this layout first. Only let Windows adjust it if it
+    // can't be used as it is.
+    auto error = SetDisplayConfig(
+        (UINT32)rgPathInfo.size(), rgPathInfo.data(),
+        (UINT32)rgModeInfo.size(), rgModeInfo.empty() ? NULL : rgModeInfo.data(),
+        flags);
+    if (error == ERROR_SUCCESS || error == ERROR_ACCESS_DENIED) {
+        return error;
+    }
+
+    return SetDisplayConfig(
+        (UINT32)rgPathInfo.size(), rgPathInfo.data(),
+        (UINT32)rgModeInfo.size(), rgModeInfo.empty() ? NULL : rgModeInfo.data(),
+        flags | SDC_ALLOW_CHANGES);
+}
+
+struct Win32SourceRefreshRates {
+    // False if the source isn't showing anything
+    bool found;
+    DWORD current;
+    std::set<DWORD> rates;
+};
+
+// Refresh rates are listed and set per GDI device (\\.\DISPLAY1), which is
+// what Windows calls a source there.
+bool GetSourceDevMode(const struct Win32TransientDeviceId &source, DISPLAYCONFIG_SOURCE_DEVICE_NAME *const name, DEVMODEW *const current) {
+    *name = {};
+    name->header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    name->header.size = sizeof(*name);
+    name->header.adapterId = source.adapterId;
+    name->header.id = source.id;
+    if (DisplayConfigGetDeviceInfo(&name->header) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    *current = {};
+    current->dmSize = sizeof(*current);
+    return EnumDisplaySettingsExW(name->viewGdiDeviceName, ENUM_CURRENT_SETTINGS, current, 0) != FALSE;
+}
+
+// The refresh rates that are available without changing the resolution
+struct Win32SourceRefreshRates ListRefreshRates(const struct Win32TransientDeviceId &source) {
+    struct Win32SourceRefreshRates result = {};
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME name;
+    DEVMODEW current;
+    if (!GetSourceDevMode(source, &name, &current)) {
+        return result;
+    }
+    result.found = true;
+    result.current = current.dmDisplayFrequency;
+
+    DEVMODEW mode = {};
+    mode.dmSize = sizeof(mode);
+    for (DWORD i = 0; EnumDisplaySettingsExW(name.viewGdiDeviceName, i, &mode, 0); i++) {
+        // 0 and 1 stand for the hardware's default rate
+        if (mode.dmPelsWidth == current.dmPelsWidth && mode.dmPelsHeight == current.dmPelsHeight &&
+            mode.dmBitsPerPel == current.dmBitsPerPel && !(mode.dmDisplayFlags & DM_INTERLACED) &&
+            mode.dmDisplayFrequency > 1) {
+            result.rates.insert(mode.dmDisplayFrequency);
+        }
+    }
+    return result;
+}
+
+// Returns a DISP_CHANGE_* code
+LONG SetRefreshRate(const struct Win32TransientDeviceId &source, DWORD rate, bool validateOnly, bool persistent) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME name;
+    DEVMODEW mode;
+    if (!GetSourceDevMode(source, &name, &mode)) {
+        return DISP_CHANGE_BADPARAM;
+    }
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+    mode.dmDisplayFrequency = rate;
+
+    auto result = ChangeDisplaySettingsExW(name.viewGdiDeviceName, &mode, NULL, CDS_TEST, NULL);
+    if (validateOnly || result != DISP_CHANGE_SUCCESSFUL) {
+        return result;
+    }
+    return ChangeDisplaySettingsExW(name.viewGdiDeviceName, &mode, NULL, persistent ? CDS_UPDATEREGISTRY : 0, NULL);
 }
 
 Napi::Object ConvertLUID(Napi::Env env, const LUID *luid) {
@@ -1012,6 +1193,193 @@ Napi::Value Win32RestoreDisplayConfig(const Napi::CallbackInfo &info) {
     return Napi::Boolean::New(info.Env(), true);
 }
 
+class Win32ApplyDisplayLayoutWorker : public Napi::AsyncWorker {
+   public:
+    Win32ApplyDisplayLayoutWorker(Napi::Function &callback, std::shared_ptr<struct Win32LayoutArgs> args)
+        : Napi::AsyncWorker(callback), args(args), errorCode(ERROR_SUCCESS) {}
+
+    void Execute() {
+        this->errorCode = ApplyDisplayLayout(this->args);
+    }
+
+    std::vector<napi_value> GetResult(Napi::Env env) {
+        std::vector<napi_value> result{env.Null(), Napi::Number::New(env, (double)this->errorCode)};
+        return result;
+    }
+
+   private:
+    std::shared_ptr<struct Win32LayoutArgs> args;
+    LONG errorCode;
+};
+
+template <typename T>
+bool ExtractStruct(Napi::Value val, T *const receiver) {
+    if (!val.IsBuffer()) {
+        return false;
+    }
+    auto buffer = val.As<Napi::Buffer<uint8_t>>();
+    if (buffer.Length() != sizeof(T)) {
+        return false;
+    }
+    memcpy_s(receiver, sizeof(T), buffer.Data(), buffer.Length());
+    return true;
+}
+
+bool ExtractLayoutEntry(Napi::Object obj, struct Win32LayoutEntry *const receiver) {
+    if (!ExtractStruct(obj.Get("pathBuffer"), &receiver->path)) {
+        return false;
+    }
+    receiver->hasSavedPath = ExtractStruct(obj.Get("savedPathBuffer"), &receiver->savedPath);
+
+    receiver->hasModes = false;
+    receiver->position.x = receiver->position.y = 0;
+    auto sourceModeVal = obj.Get("sourceModeBuffer");
+    auto targetModeVal = obj.Get("targetModeBuffer");
+    if (sourceModeVal.IsUndefined() && targetModeVal.IsUndefined()) {
+        return true;
+    }
+
+    auto xVal = obj.Get("x");
+    auto yVal = obj.Get("y");
+    if (!ExtractStruct(sourceModeVal, &receiver->sourceMode) ||
+        !ExtractStruct(targetModeVal, &receiver->targetMode) ||
+        !xVal.IsNumber() || !yVal.IsNumber()) {
+        return false;
+    }
+    receiver->position.x = xVal.As<Napi::Number>().Int32Value();
+    receiver->position.y = yVal.As<Napi::Number>().Int32Value();
+    receiver->hasModes = true;
+    return true;
+}
+
+Napi::Value Win32ApplyDisplayLayout(const Napi::CallbackInfo &info) {
+    if (info.Length() < 2 || !info[0].IsObject() || !info[1].IsFunction()) {
+        return Napi::Boolean::New(info.Env(), false);
+    }
+
+    auto obj = info[0].As<Napi::Object>();
+    auto args = std::make_shared<struct Win32LayoutArgs>();
+    args->extend = (bool)obj.Get("extend").ToBoolean();
+    args->validateOnly = (bool)obj.Get("validateOnly").ToBoolean();
+    args->persistent = (bool)obj.Get("persistent").ToBoolean();
+
+    auto entriesVal = obj.Get("entries");
+    if (entriesVal.IsArray()) {
+        auto entries = entriesVal.As<Napi::Array>();
+        for (uint32_t i = 0; i < entries.Length(); i++) {
+            Napi::Value entryVal = entries.Get(i);
+            struct Win32LayoutEntry entry = {};
+            if (!entryVal.IsObject() || !ExtractLayoutEntry(entryVal.As<Napi::Object>(), &entry)) {
+                return Napi::Boolean::New(info.Env(), false);
+            }
+            args->entries.push_back(entry);
+        }
+    }
+
+    auto callback = info[1].As<Napi::Function>();
+    auto worker = new Win32ApplyDisplayLayoutWorker(callback, args);
+    worker->Queue();
+    return Napi::Boolean::New(info.Env(), true);
+}
+
+class Win32ListRefreshRatesWorker : public Napi::AsyncWorker {
+   public:
+    Win32ListRefreshRatesWorker(Napi::Function &callback, std::vector<struct Win32TransientDeviceId> sources)
+        : Napi::AsyncWorker(callback), sources(sources), results() {}
+
+    void Execute() {
+        for (auto it = this->sources.begin(); it != this->sources.end(); it++) {
+            this->results.push_back(ListRefreshRates(*it));
+        }
+    }
+
+    std::vector<napi_value> GetResult(Napi::Env env) {
+        auto list = Napi::Array::New(env, this->results.size());
+        for (uint32_t i = 0; i < this->results.size(); i++) {
+            if (!this->results[i].found) {
+                list.Set(i, env.Null());
+                continue;
+            }
+            auto rates = Napi::Array::New(env, this->results[i].rates.size());
+            uint32_t index = 0;
+            for (auto rate : this->results[i].rates) {
+                rates.Set(index++, (double)rate);
+            }
+            auto item = Napi::Object::New(env);
+            item.Set("current", (double)this->results[i].current);
+            item.Set("rates", rates);
+            list.Set(i, item);
+        }
+        return {env.Null(), list};
+    }
+
+   private:
+    std::vector<struct Win32TransientDeviceId> sources;
+    std::vector<struct Win32SourceRefreshRates> results;
+};
+
+Napi::Value Win32ListRefreshRates(const Napi::CallbackInfo &info) {
+    if (info.Length() < 2 || !info[0].IsArray() || !info[1].IsFunction()) {
+        return Napi::Boolean::New(info.Env(), false);
+    }
+
+    std::vector<struct Win32TransientDeviceId> sources;
+    auto list = info[0].As<Napi::Array>();
+    for (uint32_t i = 0; i < list.Length(); i++) {
+        struct Win32TransientDeviceId source;
+        if (!ExtractTransientDeviceId(list.Get(i), &source)) {
+            return Napi::Boolean::New(info.Env(), false);
+        }
+        sources.push_back(source);
+    }
+
+    auto callback = info[1].As<Napi::Function>();
+    auto worker = new Win32ListRefreshRatesWorker(callback, sources);
+    worker->Queue();
+    return Napi::Boolean::New(info.Env(), true);
+}
+
+class Win32SetRefreshRateWorker : public Napi::AsyncWorker {
+   public:
+    Win32SetRefreshRateWorker(Napi::Function &callback, struct Win32TransientDeviceId source, DWORD rate, bool validateOnly, bool persistent)
+        : Napi::AsyncWorker(callback), source(source), rate(rate), validateOnly(validateOnly), persistent(persistent), result(DISP_CHANGE_FAILED) {}
+
+    void Execute() {
+        this->result = SetRefreshRate(this->source, this->rate, this->validateOnly, this->persistent);
+    }
+
+    std::vector<napi_value> GetResult(Napi::Env env) {
+        return {env.Null(), Napi::Number::New(env, (double)this->result)};
+    }
+
+   private:
+    struct Win32TransientDeviceId source;
+    DWORD rate;
+    bool validateOnly;
+    bool persistent;
+    LONG result;
+};
+
+Napi::Value Win32SetRefreshRate(const Napi::CallbackInfo &info) {
+    if (info.Length() < 2 || !info[0].IsObject() || !info[1].IsFunction()) {
+        return Napi::Boolean::New(info.Env(), false);
+    }
+
+    auto obj = info[0].As<Napi::Object>();
+    struct Win32TransientDeviceId source;
+    auto rateVal = obj.Get("rate");
+    if (!ExtractTransientDeviceId(obj.Get("source"), &source) || !rateVal.IsNumber()) {
+        return Napi::Boolean::New(info.Env(), false);
+    }
+
+    auto callback = info[1].As<Napi::Function>();
+    auto worker = new Win32SetRefreshRateWorker(
+        callback, source, rateVal.As<Napi::Number>().Uint32Value(),
+        (bool)obj.Get("validateOnly").ToBoolean(), (bool)obj.Get("persistent").ToBoolean());
+    worker->Queue();
+    return Napi::Boolean::New(info.Env(), true);
+}
+
 static Win32DisplayChangeContext *displayEventContext = NULL;
 
 Napi::Value Win32ListenForDisplayChanges(const Napi::CallbackInfo &info) {
@@ -1055,6 +1423,9 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
     exports.Set("win32_queryDisplayConfig", Napi::Function::New(env, Win32QueryDisplayConfig));
     exports.Set("win32_toggleEnabledDisplays", Napi::Function::New(env, Win32ToggleEnabledDisplays));
     exports.Set("win32_restoreDisplayConfig", Napi::Function::New(env, Win32RestoreDisplayConfig));
+    exports.Set("win32_applyDisplayLayout", Napi::Function::New(env, Win32ApplyDisplayLayout));
+    exports.Set("win32_listRefreshRates", Napi::Function::New(env, Win32ListRefreshRates));
+    exports.Set("win32_setRefreshRate", Napi::Function::New(env, Win32SetRefreshRate));
 
     // Take note: while none of these functions are meant to be called directly in JavaScript,
     // these two in particular _depend_ on ordering enforced by JavaScript to function correctly.

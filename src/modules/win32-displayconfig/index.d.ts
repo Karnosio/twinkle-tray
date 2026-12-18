@@ -179,6 +179,42 @@ export function restoreDisplayConfig(
   args: RestoreDisplayConfigArgs
 ): Promise<void>;
 
+export interface DisplayLayoutEntry {
+  pathBuffer: Buffer;
+  savedPathBuffer?: Buffer;
+  sourceModeBuffer?: Buffer;
+  targetModeBuffer?: Buffer;
+  x?: number;
+  y?: number;
+}
+
+export interface ApplyDisplayLayoutArgs {
+  entries?: DisplayLayoutEntry[];
+  extend?: boolean;
+  validateOnly?: boolean;
+  persistent?: boolean;
+}
+
+export function applyDisplayLayout(args: ApplyDisplayLayoutArgs): Promise<void>;
+
+export interface SourceRefreshRates {
+  current: number;
+  rates: number[];
+}
+
+export function listRefreshRates(
+  sources: ConfigId[]
+): Promise<(SourceRefreshRates | null)[]>;
+
+export interface SetRefreshRateArgs {
+  source: ConfigId;
+  rate: number;
+  validateOnly?: boolean;
+  persistent?: boolean;
+}
+
+export function setRefreshRate(args: SetRefreshRateArgs): Promise<void>;
+
 export type DisplayChangeListener = {
   (err: Error): void;
   (err: null, conf: ExtractedDisplayConfig[]): void;

@@ -484,6 +484,260 @@ body[data-is-win11="false"] #root {
 
 
 
+//
+// Turning displays on and off
+//
+
+// A button in the accent color. It keeps that color while the pointer is on
+// it, and only gets a little transparent like in Windows.
+@mixin accent-button {
+    &, &:hover:not(:disabled) {
+        background: var(--system-accent-dark1);
+        color: white;
+
+        @media screen and (prefers-color-scheme: dark) {
+            background: var(--system-accent-light2);
+            color: black;
+        }
+    }
+
+    &:not(:disabled) {
+        opacity: 1;
+    }
+
+    &:hover:not(:disabled) {
+        opacity: 0.85;
+    }
+}
+
+#root[data-mode="normal"] .name-row .title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.display-controls {
+    display: flex;
+    flex: none;
+    align-items: center;
+    margin: -6px 0 -6px 8px;
+
+    button {
+        appearance: none;
+        border: 0;
+        background: none;
+        color: var(--tray-text);
+        cursor: pointer;
+        box-sizing: border-box;
+
+        &:disabled {
+            cursor: default;
+            opacity: 0.35;
+        }
+    }
+
+    .display-only {
+        padding: 6px;
+        line-height: 1;
+        opacity: 0.7;
+
+        &:hover:not(:disabled) {
+            opacity: 1;
+        }
+
+    }
+
+    .display-rate, .display-hdr {
+        padding: 5px 6px;
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 1;
+        white-space: nowrap;
+        border-radius: 4px;
+        opacity: 0.7;
+
+        &:hover:not(:disabled), &[aria-expanded="true"] {
+            opacity: 1;
+            background: var(--button-background);
+        }
+    }
+
+    .display-hdr[aria-pressed="true"] {
+        @include accent-button;
+    }
+
+    .display-toggle {
+        position: relative;
+        width: 36px;
+        height: 18px;
+        margin-left: 6px;
+        padding: 0;
+        border: 1px solid var(--tray-text);
+        border-radius: 18px;
+
+        &:before {
+            content: '';
+            position: absolute;
+            top: 50%;
+            left: 4px;
+            width: 10px;
+            height: 10px;
+            margin-top: -5px;
+            border-radius: 10px;
+            background: var(--tray-text);
+            transition: transform 0.166s;
+        }
+
+        &[aria-checked="true"] {
+            border-color: var(--system-accent-dark1);
+            background: var(--system-accent-dark1);
+
+            &:before {
+                background: white;
+                transform: translateX(16px);
+            }
+
+            @media screen and (prefers-color-scheme: dark) {
+                border-color: var(--system-accent-light2);
+                background: var(--system-accent-light2);
+
+                &:before {
+                    background: black;
+                }
+            }
+        }
+    }
+}
+
+// More specific than the icon next to the display's name
+.name-row .display-controls .display-only .icon {
+    display: block;
+    font-size: 18px;
+    margin: 0;
+}
+
+.rate-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding-bottom: 18px;
+
+    .rate-question {
+        flex: 1;
+        font-size: 13px;
+    }
+
+    button {
+        appearance: none;
+        min-width: 40px;
+        padding: 6px 8px;
+        border: 0;
+        border-radius: 4px;
+        background: var(--button-background);
+        color: var(--tray-text);
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 1.2;
+        cursor: pointer;
+
+        &:hover:not(:disabled) {
+            background: var(--button-highlight);
+        }
+
+        &:disabled {
+            cursor: default;
+            opacity: 0.5;
+        }
+
+        &[aria-pressed="true"], &.rate-keep {
+            @include accent-button;
+        }
+    }
+
+    // Keeps its width while counting down
+    .rate-revert {
+        min-width: 96px;
+        font-variant-numeric: tabular-nums;
+    }
+}
+
+.display-row .rate-row {
+    padding: 6px 0 10px;
+}
+
+.display-rows {
+    padding-bottom: 18px;
+}
+
+.display-row {
+    .name-row {
+        display: flex;
+        align-items: center;
+        height: 34px;
+
+        & > .icon {
+            font-size: 22px;
+            margin-right: 10px;
+            line-height: 1;
+        }
+
+        .title {
+            flex: 1;
+            font-size: 16px;
+        }
+    }
+
+    &[data-active="false"] .name-row > .icon,
+    &[data-active="false"] .name-row > .title {
+        opacity: 0.5;
+    }
+}
+
+#root[data-segoe-u-i-variable="true"][data-mode="normal"] .display-row .name-row .title {
+    font-family: "Segoe UI Variable Small", "Segoe UI";
+    font-weight: 300;
+    font-size: 14.5px;
+}
+
+.display-error {
+    margin-top: 8px;
+    font-size: 13px;
+    line-height: 1.35;
+}
+
+.display-extend {
+    appearance: none;
+    display: block;
+    width: 100%;
+    margin-top: 10px;
+    padding: 8px 12px;
+    border: 0;
+    border-radius: 4px;
+    background: var(--button-background);
+    color: var(--tray-text);
+    font-family: inherit;
+    font-size: 13px;
+    cursor: pointer;
+
+    &:hover:not(:disabled) {
+        background: var(--button-highlight);
+    }
+
+    &:disabled {
+        cursor: default;
+        opacity: 0.5;
+    }
+}
+
+#root[data-mode="overlay"] {
+    .display-controls, .display-rows, .rate-row {
+        display: none;
+    }
+}
+
+
 // Windows 11 style
 body[data-is-win11="true"] {
     #root[data-mode="normal"], #root[data-mode="overlay"] {

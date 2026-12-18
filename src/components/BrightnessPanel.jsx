@@ -2,6 +2,7 @@ import React, { memo, useEffect, useMemo, useRef, useState } from "react";
 import Slider from "./Slider";
 import DDCCISliders from "./DDCCISliders"
 import HDRSliders from "./HDRSliders";
+import { DisplayControls, DisplayRates, DisplayRows } from "./DisplayControls";
 import TranslateReact from "../TranslateReact"
 import getMonitorName from "../utils/BrightnessPanel/getMonitorName";
 import { usesGammaSlider, isAdjustableDisplay } from "./utilts/monitor.util";
@@ -18,11 +19,14 @@ const BrightnessPanel = memo(function BrightnessPanel() {
     update: false,
     sleeping: false,
     updateProgress: 0,
-    slidersLocked: window.slidersLocked
+    slidersLocked: window.slidersLocked,
+    displayStates: window.displayStates
   })
   const [doBackgroundEvent, setDoBackgroundEvent] = useState(false)
   const [levelsChanged, setLevelsChanged] = useState(false)
   const [init, setInit] = useState(false)
+  // The display whose refresh rates are shown
+  const [openRates, setOpenRates] = useState(false)
   // Monitors whose level the user changed since the last send. Only these are
   // sent, so opening the panel never writes old values back to every monitor.
   const changedMonitors = useRef(new Set())
@@ -34,13 +38,18 @@ const BrightnessPanel = memo(function BrightnessPanel() {
   const [T] = useState(new TranslateReact({}, {}))
   const [, setLocalizationVersion] = useState(0)
 
+  const getDisplay = (key) => state.displayStates.displays.find(display => display.key === key)
+  // The monitors list is refreshed a few seconds after a display is turned off
+  const isDisplayOff = (key) => (getDisplay(key)?.active === false)
+
   const numMonitors = useMemo(() => {
     let localNumMonitors = 0
     for (let key in state.monitors) {
+      if (isDisplayOff(key)) continue;
       if ((isAdjustableDisplay(state.monitors[key]) || state.monitors[key].hdr === "active") && !(state.hideDisplays?.[key] === true)) localNumMonitors++;
     }
     return localNumMonitors
-  }, [state.monitors, state.hideDisplays])
+  }, [state.monitors, state.hideDisplays, state.displayStates])
 
   let updateInterval = null
   let panelHeight = -1
@@ -167,6 +176,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
 
   const recievedSleep = (e) => {
     setState(prev => ({ ...prev, sleeping: e.detail }))
+    if (e.detail) setOpenRates(false)
   }
 
 
@@ -197,6 +207,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
   }
 
   const handleSlidersLockedUpdate = (e) => setState(prev => ({ ...prev, slidersLocked: e.detail }))
+  const handleDisplayStatesUpdate = (e) => setState(prev => ({ ...prev, displayStates: e.detail }))
   const handleUpdateProgress = (e) => setState(prev => ({ ...prev, updateProgress: e.detail.progress }))
 
   useEffect(() => {
@@ -225,6 +236,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
     window.addEventListener("updateUpdated", handleUpdateUpdated)
     window.addEventListener("sleepUpdated", handleSleepUpdated)
     window.addEventListener("slidersLocked", handleSlidersLockedUpdated)
+    window.addEventListener("displayStatesUpdated", handleDisplayStatesUpdate)
 
     if (window.isAppX === false) {
       window.addEventListener("updateProgress", handleProgressUpdated)
@@ -238,6 +250,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
     window.requestSettings()
     window.requestMonitors()
     window.ipc.send('request-localization')
+    window.ipc.send('request-display-states')
     window.reactReady = true
 
     return () => {
@@ -247,6 +260,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
       window.removeEventListener("updateUpdated", handleUpdateUpdated)
       window.removeEventListener("sleepUpdated", handleSleepUpdated)
       window.removeEventListener("slidersLocked", handleSlidersLockedUpdated)
+      window.removeEventListener("displayStatesUpdated", handleDisplayStatesUpdate)
       window.removeEventListener("updateProgress", handleProgressUpdated)
     }
   }, [])
@@ -258,6 +272,32 @@ const BrightnessPanel = memo(function BrightnessPanel() {
       window.sendHeight(height)
     }
   })
+
+  const toggleRates = (key) => setOpenRates(prev => (prev === key ? false : key))
+
+  const renderForDisplay = (Component, key) => {
+    const display = getDisplay(key)
+    if (!display) return null
+    return (<Component display={display} displayStates={state.displayStates} ratesOpen={openRates === key} onToggleRates={toggleRates} T={T} />)
+  }
+  const getDisplayControls = (key) => renderForDisplay(DisplayControls, key)
+  const getDisplayRates = (key) => renderForDisplay(DisplayRates, key)
+
+  const hasSlider = (monitor) => (
+    (isAdjustableDisplay(monitor) || monitor.hdr === "active") && !isDisplayOff(monitor.key)
+  )
+
+  const getDisplayRows = () => {
+    const { displays } = state.displayStates
+    const withoutSlider = displays.filter(display => {
+      if (displays.length < 2) return false
+      if (state.hideDisplays?.[display.key] === true) return false
+      // Linked levels show one slider for all displays
+      if (state.linkedLevelsActive) return true
+      return !(state.monitors?.[display.key] && hasSlider(state.monitors[display.key]))
+    })
+    return (<DisplayRows displays={withoutSlider} displayStates={state.displayStates} names={state.names} openRates={openRates} onToggleRates={toggleRates} T={T} />)
+  }
 
   const getMonitors = () => {
     if (!state.monitors || numMonitors == 0) {
@@ -271,6 +311,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
         let lastValidMonitor
         for(const key in state.monitors) {
           const monitor = state.monitors[key]
+          if(isDisplayOff(key)) continue;
           if(monitor.type == "wmi" || monitor.type == "studio-display" || monitor.type == "software" || (monitor.type == "ddcci" && monitor.brightnessType) || monitor.hdr === "active" || usesGammaSlider(monitor)) {
            lastValidMonitor = monitor 
           }
@@ -311,7 +352,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
         }
 
         return sorted.map((monitor) => {
-          if ((!isAdjustableDisplay(monitor) && monitor.hdr !== "active") || window.settings?.hideDisplays?.[monitor.key] === true) {
+          if (!hasSlider(monitor) || window.settings?.hideDisplays?.[monitor.key] === true) {
             return (<div key={monitor.key}></div>)
           } else {
             if (monitor.type == "wmi" || monitor.type == "studio-display" || monitor.type == "software" || (monitor.type == "ddcci" && monitor.brightnessType) || monitor.hdr === "active" || usesGammaSlider(monitor)) {
@@ -347,7 +388,10 @@ const BrightnessPanel = memo(function BrightnessPanel() {
               const showPowerButton = () => {
                 const customFeatureEnabled = window.settings?.monitorFeaturesSettings?.[monitor?.hwid[1]]?.["0xD6"]
                 if (monitorFeatures?.["0xD6"] && (monitor.features?.["0xD6"] || customFeatureEnabled)) {
-                  return (<div className="feature-power-icon simple" onClick={powerOff}><span className="icon vfix">&#xE7E8;</span><span>{(monitor.features?.["0xD6"][0] >= 4 ? T.t("PANEL_LABEL_TURN_ON") : T.t("PANEL_LABEL_TURN_OFF"))}</span></div>)
+                  const label = (monitor.features?.["0xD6"][0] >= 4 ? T.t("PANEL_LABEL_TURN_ON") : T.t("PANEL_LABEL_TURN_OFF"))
+                  // Next to the display controls there's only room for the icon
+                  const showLabel = !getDisplay(monitor.key)
+                  return (<div className="feature-power-icon simple" title={label} onClick={powerOff}><span className="icon vfix">&#xE7E8;</span>{showLabel ? <span>{label}</span> : null}</div>)
                 }
               }
 
@@ -364,15 +408,18 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                           <div className="icon"><span>&#xE7F4;</span></div>
                           <div className="title">{getMonitorName(monitor, state.names)}</div>
                           { showPowerButton() }
+                          { getDisplayControls(monitor.key) }
                         </div>
                       </div>
+                      { getDisplayRates(monitor.key) }
                       <HDRSliders monitor={monitor} scrollAmount={window.settings?.scrollFlyoutAmount} />
                     </div>
                   )
                 }
                 return (
                   <div className="monitor-sliders" key={monitor.key}>
-                    <Slider name={getMonitorName(monitor, state.names)} id={monitor.id} level={monitor.brightness} min={0} max={100} num={monitor.num} monitortype={monitor.type} hwid={monitor.key} key={monitor.key} onChange={handleChange} afterName={showPowerButton()} scrollAmount={window.settings?.scrollFlyoutAmount} />
+                    <Slider name={getMonitorName(monitor, state.names)} id={monitor.id} level={monitor.brightness} min={0} max={100} num={monitor.num} monitortype={monitor.type} hwid={monitor.key} key={monitor.key} onChange={handleChange} afterName={<>{showPowerButton()}{getDisplayControls(monitor.key)}</>} scrollAmount={window.settings?.scrollFlyoutAmount} />
+                    {getDisplayRates(monitor.key)}
                   </div>
                 )
               } else {
@@ -383,8 +430,10 @@ const BrightnessPanel = memo(function BrightnessPanel() {
                         <div className="icon">{(monitor.type == "wmi" ? <span>&#xE770;</span> : <span>&#xE7F4;</span>)}</div>
                         <div className="title">{getMonitorName(monitor, state.names)}</div>
                         {showPowerButton()}
+                        {getDisplayControls(monitor.key)}
                       </div>
                     </div>
+                    {getDisplayRates(monitor.key)}
                     {/* For HDR displays that only support SDR, hide the regular brightness slider. */}
                     { !isHDROnlySDR && (
                       <div className="feature-row feature-brightness">
@@ -432,6 +481,7 @@ const BrightnessPanel = memo(function BrightnessPanel() {
         </div>
       </div>
       {state.sleeping ? (<div></div>) : getMonitors()}
+      {state.sleeping ? null : getDisplayRows()}
       {
         (state.update && state.update.show)
           ?

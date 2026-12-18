@@ -426,7 +426,9 @@ export default class SettingsWindow extends PureComponent {
 
 
     getUpdate = () => {
-        if (window.isAppX) {
+        if (window.updatesDisabled) {
+            return (<p>{T.t("SETTINGS_UPDATES_DISABLED")}</p>)
+        } else if (window.isAppX) {
             return (
                 <p><a onClick={() => { window.openURL("ms-store") }}>{T.t("SETTINGS_UPDATES_MS_STORE")}</a></p>
             )
@@ -1705,7 +1707,7 @@ export default class SettingsWindow extends PureComponent {
                                     <p>{T.h("SETTINGS_UPDATES_VERSION", '<b>' + (window.version ? `${window.version}${window.versionTag && window.versionBuild ? ` (${window.versionBuild})` : ""}` : "not available") + '</b>')}</p>
                                     {this.getUpdate()}
                                 </div>
-                                <div className="pageSection" style={{ display: (window.isAppX ? "none" : (this.isSection("updates") ? "block" : "none")) }}>
+                                <div className="pageSection" style={{ display: (window.isAppX || window.updatesDisabled ? "none" : (this.isSection("updates") ? "block" : "none")) }}>
                                     <SettingsOption title={T.t("SETTINGS_UPDATES_AUTOMATIC_TITLE")} description={T.t("SETTINGS_UPDATES_AUTOMATIC_DESC")} input={this.renderToggle("checkForUpdates")} />
                                     <SettingsOption title={T.t("SETTINGS_UPDATES_CHANNEL")} input={
                                         <select value={this.state.rawSettings.branch} onChange={(e) => { window.sendSettings({ branch: e.target.value }) }}>
@@ -1940,7 +1942,7 @@ function SettingsPage(props) {
 
 function ActionItem(props) {
     const { action, monitors, monitorNames } = props
-    const showDisplaysList = (action.type != "off" && action.type != "refresh")
+    const showDisplaysList = (action.type != "off" && action.type != "refresh" && action.type != "extend")
 
     const getHotkeyMonitors = () => {
         try {
@@ -1971,7 +1973,7 @@ function ActionItem(props) {
     const getHotkeyInput = () => {
         if (action.type === "off") {
             return (<div className="input-row"><p style={{lineHeight: 1.2}}>{T.t("SETTINGS_HOTKEY_OFF_WARN")}</p></div>)
-        } else if (action.type === "refresh") {
+        } else if (action.type === "refresh" || action.type === "extend") {
             return null
         } else {
             let selectBoxValue = action.target
@@ -2096,6 +2098,7 @@ function ActionItem(props) {
                                 <option value="cycle">{T.t("SETTINGS_HOTKEY_ACTION_CYCLE")}</option>
                                 <option value="off">{T.t("PANEL_BUTTON_TURN_OFF_DISPLAYS")}</option>
                                 <option value="refresh">{T.t("GENERIC_REFRESH_DISPLAYS")}</option>
+                                <option value="extend">{T.t("GENERIC_EXTEND_DISPLAYS")}</option>
                             </select>
                         </div>
                     </div>
